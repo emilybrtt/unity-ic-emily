@@ -493,7 +493,7 @@ namespace GaussianSplatting.Runtime
                 public int m_SHOrder = 3;
 
         // mostra um dos atributos de material no lugar da cor (so para conferir o que foi carregado)
-        public enum MaterialView { Off, Albedo, Normal, Roughness, PointLights }
+        public enum MaterialView { Off, Albedo, Normal, Roughness, PointLights, EnvSH } // IC: adicionado EnvSH
         [Tooltip("Show a material attribute instead of the trained color (needs a Relightable 3D Gaussian PLY)")]
         public MaterialView m_MaterialView = MaterialView.Off;
         GraphicsBuffer m_GpuMaterialData;
@@ -502,12 +502,22 @@ namespace GaussianSplatting.Runtime
         
         // luzes pontuais (porta do relight_points.py). Na formula, I * cor = Light.intensity * Light.color
         public const int kMaxPointLights = 8;
-        [Tooltip("Point lights used by the PointLights view (max 8)")]
+        [Tooltip("Point lights used by the PointLights / EnvSH views (max 8)")]
         public Light[] m_PointLights = Array.Empty<Light>();
         [Range(0f, 1f)] [Tooltip("Ambient term: ambient * albedo (relight_points.py --ambient)")]
         public float m_Ambient = 0.03f;
         readonly Vector4[] m_LightPos = new Vector4[kMaxPointLights];
         readonly Vector4[] m_LightColor = new Vector4[kMaxPointLights];
+
+        // IC: irradiancia difusa do ambiente por Harmonicos Esfericos (preset de teste ou RenderSettings.ambientProbe)
+        public bool m_EnvSHUsePreset = true;
+        [Range(0, 2)] [Tooltip("Ordem dos Harmonicos Esfericos da luz ambiente: 0 (1 coef), 1 (4 coef) ou 2 (9 coef)")]
+        public int m_EnvSHOrder = 2;
+        [Range(0f, 360f)] [Tooltip("Gira o ambiente HE ao redor do eixo vertical para ver a luz mudando")]
+        public float m_EnvSHRotation = 35f;
+        [Range(0f, 5f)] [Tooltip("Multiplicador de exposicao para a irradiancia HE do ambiente")]
+        public float m_EnvSHIntensity = 1.2f;
+        readonly Vector4[] m_EnvSH = new Vector4[9];
 
         int m_SplatCount;
         GraphicsBuffer m_GpuPosData;
@@ -543,6 +553,10 @@ namespace GaussianSplatting.Runtime
             public static readonly int LightColor = Shader.PropertyToID("_LightColor");
             public static readonly int LightCount = Shader.PropertyToID("_LightCount");
             public static readonly int Ambient = Shader.PropertyToID("_Ambient");
+            // IC: propriedades de HE do ambiente
+            public static readonly int EnvSH = Shader.PropertyToID("_EnvSH");
+            public static readonly int EnvSHOrder = Shader.PropertyToID("_EnvSHOrder");
+            public static readonly int EnvSHIntensity = Shader.PropertyToID("_EnvSHIntensity");
             public static readonly int SHCoefficients = Shader.PropertyToID("_SHCoefficients");
             public static readonly int SplatViewData = Shader.PropertyToID("_SplatViewData");
             public static readonly int SplatOffset = Shader.PropertyToID("_SplatOffset");
@@ -765,6 +779,28 @@ namespace GaussianSplatting.Runtime
             cmb.SetComputeVectorArrayParam(cs, Props.LightColor, m_LightColor);
             cmb.SetComputeIntParam(cs, Props.LightCount, lightCount);
             cmb.SetComputeFloatParam(cs, Props.Ambient, m_Ambient);
+
+            // IC: extrai os 9 coeficientes RGB (L0, L1, L2) do preset giratorio ou de RenderSettings.ambientProbe
+            SphericalHarmonicsL2 envProbe;
+            if (m_EnvSHUsePreset)
+            {
+                envProbe = new SphericalHarmonicsL2();
+                float rad = m_EnvSHRotation * Mathf.Deg2Rad;
+                Vector3 keyDir = new Vector3(Mathf.Cos(rad) * 0.85f, 0.52f, Mathf.Sin(rad) * 0.85f).normalized;
+                Vector3 fillDir = new Vector3(-Mathf.Cos(rad) * 0.85f, -0.35f, -Mathf.Sin(rad) * 0.85f).normalized;
+                envProbe.AddAmbientLight(new Color(0.06f, 0.07f, 0.10f));
+                envProbe.AddDirectionalLight(keyDir, new Color(1.0f, 0.55f, 0.15f), 1.3f);  // luz quente forte de um lado
+                envProbe.AddDirectionalLight(fillDir, new Color(0.15f, 0.55f, 1.0f), 0.7f); // contra-luz azul fria oposta
+            }
+            else
+            {
+                envProbe = RenderSettings.ambientProbe;
+            }
+            for (int i = 0; i < 9; ++i)
+                m_EnvSH[i] = new Vector4(envProbe[0, i], envProbe[1, i], envProbe[2, i], 0f);
+            cmb.SetComputeVectorArrayParam(cs, Props.EnvSH, m_EnvSH);
+            cmb.SetComputeIntParam(cs, Props.EnvSHOrder, m_EnvSHOrder);
+            cmb.SetComputeFloatParam(cs, Props.EnvSHIntensity, m_EnvSHIntensity);
 
             cs.GetKernelThreadGroupSizes(kKernelCalcViewData, out uint gsX, out _, out _);
             cmb.DispatchCompute(cs, kKernelCalcViewData, (m_SplatCount + (int)gsX - 1)/(int)gsX, 1, 1);
