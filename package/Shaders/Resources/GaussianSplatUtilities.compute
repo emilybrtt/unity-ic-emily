@@ -13,6 +13,9 @@
 #pragma kernel Upsweep
 #pragma kernel Scan
 #pragma kernel Downsweep
+// IC: kernels do Shadow Map de Gaussianas (limpeza + rasterizacao vista da luz)
+#pragma kernel CSClearShadowMap
+#pragma kernel CSRasterShadowMap
 
 // GPU sorting needs wave ops
 #pragma require wavebasic
@@ -84,30 +87,87 @@ float4 _LightColor[MAX_POINT_LIGHTS]; // rgb: cor * intensidade (I)
 uint _LightCount;
 float _Ambient;
 
-// IC: irradiancia por Harmonicos Esfericos de ate 2a ordem (9 coef. RGB vindos de RenderSettings.ambientProbe)
+// IC: irradiancia por Harmonicos Esfericos de ate 2a ordem (9 coef. RGB)
 float4 _EnvSH[9];
+float4 _EnvKeySH[9];       // IC: separacao do sol direcional no preset para receber sombra sem apagar o ceu
+float4 _EnvKeyDirWorld;    // IC: direcao do sol no espaco do mundo
 uint _EnvSHOrder;
 float _EnvSHIntensity;
+uint _EnvSHHasKeyShadow;
+uint _EnvSunShadowSlice;
 
-// IC: avalia E(n)/pi a partir dos 9 coeficientes do Unity (ja pre-multiplicados pelo cosseno de Ramamoorthi & Hanrahan, 2001)
-float3 ShadeEnvSH(float3 n, uint order)
+// IC: Shadow Map de Gaussianas em compute shader (portavel: DX12, Vulkan e Metal/macOS)
+#define SHADOW_RES 512
+#define MAX_SHADOW_SLICES 9
+RWStructuredBuffer<uint> _ShadowMap;
+float4 _ShadowOrigin[MAX_SHADOW_SLICES]; // xyz: origem no espaco do objeto, w: 1 = pontual, 0 = direcional
+float4 _ShadowFwd[MAX_SHADOW_SLICES];    // xyz: eixo frente da luz, w: escala em texels
+float4 _ShadowRight[MAX_SHADOW_SLICES];  // xyz: eixo direita ja dividido por tanHalfFov ou orthoSize
+float4 _ShadowUp[MAX_SHADOW_SLICES];     // xyz: eixo cima ja dividido por tanHalfFov ou orthoSize
+uint _EnableShadows;
+uint _ShadowClearCount;
+float _ShadowBias;
+
+// IC: avalia E(n)/pi a partir de 9 coeficientes de HE (Ramamoorthi & Hanrahan, 2001)
+float3 EvalEnvSH(float4 sh[9], float3 n, uint order)
 {
-    float3 irr = _EnvSH[0].rgb; // ordem 0 (1 coef)
+    float3 irr = sh[0].rgb;     // ordem 0 (1 coef)
     if (order >= 1)             // ordem 1 (+3 coef = 4)
     {
-        irr += _EnvSH[1].rgb * n.y
-             + _EnvSH[2].rgb * n.z
-             + _EnvSH[3].rgb * n.x;
+        irr += sh[1].rgb * n.y
+             + sh[2].rgb * n.z
+             + sh[3].rgb * n.x;
     }
     if (order >= 2)             // ordem 2 (+5 coef = 9)
     {
-        irr += _EnvSH[4].rgb * (n.x * n.y)
-             + _EnvSH[5].rgb * (n.y * n.z)
-             + _EnvSH[6].rgb * (3.0 * n.z * n.z - 1.0)
-             + _EnvSH[7].rgb * (n.x * n.z)
-             + _EnvSH[8].rgb * (n.x * n.x - n.y * n.y);
+        irr += sh[4].rgb * (n.x * n.y)
+             + sh[5].rgb * (n.y * n.z)
+             + sh[6].rgb * (3.0 * n.z * n.z - 1.0)
+             + sh[7].rgb * (n.x * n.z)
+             + sh[8].rgb * (n.x * n.x - n.y * n.y);
     }
-    return max(irr, 0.0); // corta valores negativos da serie truncada, igual ao sh_envmap.py
+    return max(irr, 0.0);
+}
+
+// IC: consulta visibilidade no Shadow Map com filtro PCF 3x3 (retorna 1 = iluminado, 0 = sombra)
+float SampleShadow(uint slice, float3 pos, float n_l)
+{
+    if (_EnableShadows == 0)
+        return 1.0;
+
+    float4 orig = _ShadowOrigin[slice];
+    float4 fwd  = _ShadowFwd[slice];
+    float3 rel  = pos - orig.xyz;
+    float z     = dot(rel, fwd.xyz);
+    if (z <= 0.05)
+        return 1.0;
+
+    float invZ = orig.w > 0.5 ? rcp(z) : 1.0;
+    float2 ndc = float2(dot(rel, _ShadowRight[slice].xyz), dot(rel, _ShadowUp[slice].xyz)) * invZ;
+    if (any(abs(ndc) > 1.0))
+        return 1.0;
+
+    float dist = orig.w > 0.5 ? length(rel) : z;
+    float receiverDist = dist - _ShadowBias * (1.0 + (1.0 - n_l));
+
+    float2 pix = (ndc * 0.5 + 0.5) * SHADOW_RES;
+    int2 basePix = int2(pix);
+    uint baseIdx = slice * (SHADOW_RES * SHADOW_RES);
+
+    float lit = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        int py = clamp(basePix.y + dy, 0, SHADOW_RES - 1);
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int px = clamp(basePix.x + dx, 0, SHADOW_RES - 1);
+            float closestDist = asfloat(_ShadowMap[baseIdx + py * SHADOW_RES + px]);
+            lit += (receiverDist <= closestDist) ? 1.0 : 0.0;
+        }
+    }
+    return lit * (1.0 / 9.0);
 }
 
 // Porta do GGX_specular de gaussian_renderer/neilf.py, para uma luz, com as mesmas constantes
@@ -132,7 +192,7 @@ float GGXSpecular(float3 N, float3 V, float3 L, float roughness, float fresnel)
     return frac0 * alpha2 / nom;
 }
 
-// IC: soma apenas a contribuicao direta das luzes pontuais (Lambert + GGX), sem termo ambiente
+// IC: soma a contribuicao direta das luzes pontuais (Lambert + GGX) multiplicada pela sombra V(x -> p_k)
 float3 ShadeDirectPointLights(float3 pos, float3 viewDir, SplatMaterial m)
 {
     float3 color = 0;
@@ -143,9 +203,12 @@ float3 ShadeDirectPointLights(float3 pos, float3 viewDir, SplatMaterial m)
         float dist2 = dot(toLight, toLight);
         float3 l = toLight * rsqrt(dist2);           // direcao normalizada ate a luz
         float n_l = max(dot(m.normal, l), 0);
+        if (n_l <= 0.0)
+            continue;
+        float vis = SampleShadow(k, pos, n_l);
         float f_s = GGXSpecular(m.normal, viewDir, l, m.roughness, 0.04);
         float3 radiance = _LightColor[k].rgb / dist2;
-        color += (f_d + f_s) * radiance * n_l;
+        color += (f_d + f_s) * radiance * n_l * vis;
     }
     return color;
 }
@@ -290,9 +353,16 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
                 else if (_MaterialView == 4) col.rgb = LinearToSRGB(ShadePointLights(splat.pos, objViewDir, mat));
                 else
                 {
-                    // IC: modo EnvSH — transforma normal para o mundo e aplica HE L0/L1/L2 + luzes pontuais ativas
+                    // IC: modo EnvSH — transforma normal para o mundo e aplica HE L0/L1/L2 + sombra do sol + luzes pontuais
                     float3 worldNormal = normalize(mul(mat.normal, (float3x3)_MatrixWorldToObject));
-                    float3 envDiffuse = mat.albedo * ShadeEnvSH(worldNormal, _EnvSHOrder) * _EnvSHIntensity;
+                    float3 envIrr = EvalEnvSH(_EnvSH, worldNormal, _EnvSHOrder);
+                    if (_EnvSHHasKeyShadow != 0)
+                    {
+                        float n_l_sun = max(dot(worldNormal, _EnvKeyDirWorld.xyz), 0.0);
+                        float sunVis = SampleShadow(_EnvSunShadowSlice, splat.pos, n_l_sun);
+                        envIrr += sunVis * EvalEnvSH(_EnvKeySH, worldNormal, _EnvSHOrder);
+                    }
+                    float3 envDiffuse = mat.albedo * envIrr * _EnvSHIntensity;
                     col.rgb = LinearToSRGB(envDiffuse + ShadeDirectPointLights(splat.pos, objViewDir, mat));
                 }
             }
@@ -310,5 +380,69 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
         float depth = -mul(_MatrixMV, float4(splat.pos, 1)).z;
         _SplatSortDistances[outputIndex] = FloatToSortableUint(depth);
         _SplatSortKeys[outputIndex] = outputIndex;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// IC: Kernels de Shadow Map de Gaussianas (limpa buffer com FLT_MAX e grava menor distancia por texel)
+// ---------------------------------------------------------------------------------------------
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSClearShadowMap(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ShadowClearCount)
+        _ShadowMap[id.x] = 0x7F7FFFFFu; // maior float32 positivo finito (nenhum oclusor ainda)
+}
+
+[numthreads(256, 1, 1)]
+void CSRasterShadowMap(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    uint slice = id.y;
+    if (idx >= _SplatCount)
+        return;
+
+    SplatData splat = LoadSplatGeometry(idx);
+    float opa = splat.opacity * _SplatOpacityScale;
+    if (opa < 0.25)
+        return;
+
+    float4 orig = _ShadowOrigin[slice];
+    float4 fwd  = _ShadowFwd[slice];
+    float3 rel  = splat.pos - orig.xyz;
+    float z     = dot(rel, fwd.xyz);
+    if (z <= 0.05)
+        return;
+
+    float invZ = orig.w > 0.5 ? rcp(z) : 1.0;
+    float2 ndc = float2(dot(rel, _ShadowRight[slice].xyz), dot(rel, _ShadowUp[slice].xyz)) * invZ;
+    if (any(abs(ndc) > 1.0))
+        return;
+
+    float dist = orig.w > 0.5 ? length(rel) : z;
+    float2 pix = (ndc * 0.5 + 0.5) * SHADOW_RES;
+    int2 center = int2(pix);
+
+    float sigma = max(splat.scale.x, max(splat.scale.y, splat.scale.z)) * _SplatScale;
+    float worldRad = sigma * sqrt(max(2.0 * log(opa / 0.25), 0.25));
+    float pixRadF  = clamp(worldRad * fwd.w * invZ, 0.75, 3.0);
+    int R = (int)ceil(pixRadF);
+    float r2Max = pixRadF * pixRadF;
+
+    uint depthUint = asuint(max(dist, 1e-4));
+    uint baseIdx = slice * (SHADOW_RES * SHADOW_RES);
+    for (int dy = -R; dy <= R; ++dy)
+    {
+        int py = center.y + dy;
+        if (py < 0 || py >= SHADOW_RES)
+            continue;
+        for (int dx = -R; dx <= R; ++dx)
+        {
+            if (dx * dx + dy * dy > r2Max)
+                continue;
+            int px = center.x + dx;
+            if (px < 0 || px >= SHADOW_RES)
+                continue;
+            InterlockedMin(_ShadowMap[baseIdx + py * SHADOW_RES + px], depthUint);
+        }
     }
 }

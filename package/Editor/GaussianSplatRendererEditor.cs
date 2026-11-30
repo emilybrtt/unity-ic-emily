@@ -21,11 +21,13 @@ namespace GaussianSplatting.Editor
         SerializedProperty m_PropMaterialView;
         SerializedProperty m_PropPointLights;
         SerializedProperty m_PropAmbient;
-        // IC: controles de HE do ambiente no Inspector
+        // IC: controles de HE do ambiente e Shadow Map no Inspector
         SerializedProperty m_PropEnvSHUsePreset;
         SerializedProperty m_PropEnvSHOrder;
         SerializedProperty m_PropEnvSHRotation;
         SerializedProperty m_PropEnvSHIntensity;
+        SerializedProperty m_PropEnableShadows;
+        SerializedProperty m_PropShadowBias;
 
         readonly Utils.FilePickerControl m_FilePicker = new();
         int m_CameraIndex = 0;
@@ -45,6 +47,8 @@ namespace GaussianSplatting.Editor
             m_PropEnvSHOrder = serializedObject.FindProperty("m_EnvSHOrder");
             m_PropEnvSHRotation = serializedObject.FindProperty("m_EnvSHRotation");
             m_PropEnvSHIntensity = serializedObject.FindProperty("m_EnvSHIntensity");
+            m_PropEnableShadows = serializedObject.FindProperty("m_EnableShadows");
+            m_PropShadowBias = serializedObject.FindProperty("m_ShadowBias");
         }
 
         public override bool RequiresConstantRepaint() => ((GaussianSplatRenderer)target).isLoading || m_WasLoading;
@@ -86,14 +90,20 @@ namespace GaussianSplatting.Editor
             EditorGUILayout.PropertyField(m_PropOpacityScale);
             EditorGUILayout.PropertyField(m_PropSHOrder);
             EditorGUILayout.PropertyField(m_PropMaterialView);
-            // IC: controles especificos de PointLights e EnvSH
+            // IC: controles especificos de PointLights, EnvSH e Sombras
             if (m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.PointLights)
             {
+                EditorGUILayout.PropertyField(m_PropEnableShadows);
+                if (m_PropEnableShadows.boolValue)
+                    EditorGUILayout.PropertyField(m_PropShadowBias);
                 EditorGUILayout.PropertyField(m_PropPointLights, true);
                 EditorGUILayout.PropertyField(m_PropAmbient);
             }
             else if (m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.EnvSH)
             {
+                EditorGUILayout.PropertyField(m_PropEnableShadows);
+                if (m_PropEnableShadows.boolValue)
+                    EditorGUILayout.PropertyField(m_PropShadowBias);
                 EditorGUILayout.PropertyField(m_PropEnvSHUsePreset, new GUIContent("Use Studio SH Preset"));
                 EditorGUILayout.PropertyField(m_PropEnvSHOrder);
                 if (m_PropEnvSHUsePreset.boolValue)

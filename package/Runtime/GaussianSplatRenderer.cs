@@ -518,6 +518,22 @@ namespace GaussianSplatting.Runtime
         [Range(0f, 5f)] [Tooltip("Multiplicador de exposicao para a irradiancia HE do ambiente")]
         public float m_EnvSHIntensity = 1.2f;
         readonly Vector4[] m_EnvSH = new Vector4[9];
+        readonly Vector4[] m_EnvKeySH = new Vector4[9];
+
+        // IC: Shadow Map de Gaussianas em tempo real (512x512 por luz ativa, compute shader)
+        public const int kShadowRes = 512;
+        public const int kMaxShadowSlices = kMaxPointLights + 1;
+        [Tooltip("Ativa sombras projetadas pelas Gaussianas (Shadow Map em compute shader)")]
+        public bool m_EnableShadows = true;
+        [Range(0.005f, 0.15f)] [Tooltip("Offset para evitar auto-sombra nos proprios splats (~0.035 na lego, analogo ao 0.05 do R3DG)")]
+        public float m_ShadowBias = 0.035f;
+        GraphicsBuffer m_GpuShadowMap;
+        readonly Vector4[] m_ShadowOrigin = new Vector4[kMaxShadowSlices];
+        readonly Vector4[] m_ShadowFwd = new Vector4[kMaxShadowSlices];
+        readonly Vector4[] m_ShadowRight = new Vector4[kMaxShadowSlices];
+        readonly Vector4[] m_ShadowUp = new Vector4[kMaxShadowSlices];
+        int m_KernelClearShadow = -1;
+        int m_KernelRasterShadow = -1;
 
         int m_SplatCount;
         GraphicsBuffer m_GpuPosData;
@@ -553,10 +569,22 @@ namespace GaussianSplatting.Runtime
             public static readonly int LightColor = Shader.PropertyToID("_LightColor");
             public static readonly int LightCount = Shader.PropertyToID("_LightCount");
             public static readonly int Ambient = Shader.PropertyToID("_Ambient");
-            // IC: propriedades de HE do ambiente
+            // IC: propriedades de HE do ambiente e Shadow Map
             public static readonly int EnvSH = Shader.PropertyToID("_EnvSH");
+            public static readonly int EnvKeySH = Shader.PropertyToID("_EnvKeySH");
+            public static readonly int EnvKeyDirWorld = Shader.PropertyToID("_EnvKeyDirWorld");
             public static readonly int EnvSHOrder = Shader.PropertyToID("_EnvSHOrder");
             public static readonly int EnvSHIntensity = Shader.PropertyToID("_EnvSHIntensity");
+            public static readonly int EnvSHHasKeyShadow = Shader.PropertyToID("_EnvSHHasKeyShadow");
+            public static readonly int EnvSunShadowSlice = Shader.PropertyToID("_EnvSunShadowSlice");
+            public static readonly int ShadowMap = Shader.PropertyToID("_ShadowMap");
+            public static readonly int ShadowOrigin = Shader.PropertyToID("_ShadowOrigin");
+            public static readonly int ShadowFwd = Shader.PropertyToID("_ShadowFwd");
+            public static readonly int ShadowRight = Shader.PropertyToID("_ShadowRight");
+            public static readonly int ShadowUp = Shader.PropertyToID("_ShadowUp");
+            public static readonly int EnableShadows = Shader.PropertyToID("_EnableShadows");
+            public static readonly int ShadowClearCount = Shader.PropertyToID("_ShadowClearCount");
+            public static readonly int ShadowBias = Shader.PropertyToID("_ShadowBias");
             public static readonly int SHCoefficients = Shader.PropertyToID("_SHCoefficients");
             public static readonly int SplatViewData = Shader.PropertyToID("_SplatViewData");
             public static readonly int SplatOffset = Shader.PropertyToID("_SplatOffset");
@@ -610,6 +638,7 @@ namespace GaussianSplatting.Runtime
             m_GpuColorData = Upload(data.colors, "GaussianColorData");
             m_GpuSHData = Upload(data.sh, "GaussianSHData");
             m_GpuMaterialData = Upload(data.material, "GaussianMaterialData");
+            m_GpuShadowMap = new GraphicsBuffer(GraphicsBuffer.Target.Structured, kMaxShadowSlices * kShadowRes * kShadowRes, 4) { name = "GaussianShadowMap" };
             m_HasMaterial = data.hasMaterial;
             EnsureRegistered();
             GaussianSplatRenderSystem.instance.InvalidateTemporalHistory();
@@ -712,6 +741,7 @@ namespace GaussianSplatting.Runtime
             DisposeBuffer(ref m_GpuOtherData);
             DisposeBuffer(ref m_GpuSHData);
             DisposeBuffer(ref m_GpuMaterialData);
+            DisposeBuffer(ref m_GpuShadowMap);
             m_HasMaterial = false;
 
             m_SplatCount = 0;
@@ -764,6 +794,11 @@ namespace GaussianSplatting.Runtime
             
             // posicao das luzes no espaco do objeto (o mesmo do PLY e das normais), recalculada
             // a cada quadro: mover uma luz na cena muda a iluminacao na hora
+            Vector3 boundsCenter = localBounds.center;
+            float boundsRadius = Mathf.Max(localBounds.extents.magnitude, 0.1f);
+            bool isRelighting = m_HasMaterial && (m_MaterialView == MaterialView.PointLights || m_MaterialView == MaterialView.EnvSH);
+            bool useShadows = isRelighting && m_EnableShadows;
+
             int lightCount = 0;
             foreach (var l in m_PointLights)
             {
@@ -773,6 +808,8 @@ namespace GaussianSplatting.Runtime
                 Color c = l.color.linear * l.intensity;
                 m_LightPos[lightCount] = new Vector4(p.x, p.y, p.z, 0);
                 m_LightColor[lightCount] = new Vector4(c.r, c.g, c.b, 0);
+                if (useShadows)
+                    SetupPointShadowSlice(lightCount, p, boundsCenter, boundsRadius);
                 ++lightCount;
             }
             cmb.SetComputeVectorArrayParam(cs, Props.LightPos, m_LightPos);
@@ -782,28 +819,111 @@ namespace GaussianSplatting.Runtime
 
             // IC: extrai os 9 coeficientes RGB (L0, L1, L2) do preset giratorio ou de RenderSettings.ambientProbe
             SphericalHarmonicsL2 envProbe;
+            SphericalHarmonicsL2 envKeyProbe = new SphericalHarmonicsL2();
+            int activeShadowSlices = lightCount;
+            bool hasKeyShadow = false;
+            Vector3 keyDirWorld = Vector3.up;
             if (m_EnvSHUsePreset)
             {
                 envProbe = new SphericalHarmonicsL2();
                 float rad = m_EnvSHRotation * Mathf.Deg2Rad;
-                Vector3 keyDir = new Vector3(Mathf.Cos(rad) * 0.85f, 0.52f, Mathf.Sin(rad) * 0.85f).normalized;
+                keyDirWorld = new Vector3(Mathf.Cos(rad) * 0.85f, 0.52f, Mathf.Sin(rad) * 0.85f).normalized;
                 Vector3 fillDir = new Vector3(-Mathf.Cos(rad) * 0.85f, -0.35f, -Mathf.Sin(rad) * 0.85f).normalized;
                 envProbe.AddAmbientLight(new Color(0.06f, 0.07f, 0.10f));
-                envProbe.AddDirectionalLight(keyDir, new Color(1.0f, 0.55f, 0.15f), 1.3f);  // luz quente forte de um lado
-                envProbe.AddDirectionalLight(fillDir, new Color(0.15f, 0.55f, 1.0f), 0.7f); // contra-luz azul fria oposta
+                envProbe.AddDirectionalLight(fillDir, new Color(0.15f, 0.55f, 1.0f), 0.7f);  // contra-luz azul fria oposta
+                envKeyProbe.AddDirectionalLight(keyDirWorld, new Color(1.0f, 0.55f, 0.15f), 1.3f); // sol quente separado para receber sombra
+                hasKeyShadow = true;
+                if (useShadows && m_MaterialView == MaterialView.EnvSH)
+                {
+                    Vector3 keyDirObj = matW2O.MultiplyVector(keyDirWorld).normalized;
+                    SetupDirShadowSlice(activeShadowSlices, keyDirObj, boundsCenter, boundsRadius);
+                    ++activeShadowSlices;
+                }
             }
             else
             {
                 envProbe = RenderSettings.ambientProbe;
             }
             for (int i = 0; i < 9; ++i)
+            {
                 m_EnvSH[i] = new Vector4(envProbe[0, i], envProbe[1, i], envProbe[2, i], 0f);
+                m_EnvKeySH[i] = new Vector4(envKeyProbe[0, i], envKeyProbe[1, i], envKeyProbe[2, i], 0f);
+            }
             cmb.SetComputeVectorArrayParam(cs, Props.EnvSH, m_EnvSH);
+            cmb.SetComputeVectorArrayParam(cs, Props.EnvKeySH, m_EnvKeySH);
+            cmb.SetComputeVectorParam(cs, Props.EnvKeyDirWorld, new Vector4(keyDirWorld.x, keyDirWorld.y, keyDirWorld.z, 0f));
             cmb.SetComputeIntParam(cs, Props.EnvSHOrder, m_EnvSHOrder);
             cmb.SetComputeFloatParam(cs, Props.EnvSHIntensity, m_EnvSHIntensity);
+            cmb.SetComputeIntParam(cs, Props.EnvSHHasKeyShadow, hasKeyShadow ? 1 : 0);
+            cmb.SetComputeIntParam(cs, Props.EnvSunShadowSlice, lightCount);
+
+            // IC: despacha o passe de Shadow Map (limpa + projeta Gaussianas vistas pelas luzes ativas) antes do CSCalcViewData
+            m_GpuShadowMap ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, kMaxShadowSlices * kShadowRes * kShadowRes, 4) { name = "GaussianShadowMap" };
+            if (useShadows && activeShadowSlices > 0)
+            {
+                if (m_KernelClearShadow < 0) m_KernelClearShadow = cs.FindKernel("CSClearShadowMap");
+                if (m_KernelRasterShadow < 0) m_KernelRasterShadow = cs.FindKernel("CSRasterShadowMap");
+
+                int clearCount = activeShadowSlices * kShadowRes * kShadowRes;
+                cmb.SetComputeIntParam(cs, Props.EnableShadows, 1);
+                cmb.SetComputeIntParam(cs, Props.ShadowClearCount, clearCount);
+                cmb.SetComputeFloatParam(cs, Props.ShadowBias, m_ShadowBias);
+                cmb.SetComputeVectorArrayParam(cs, Props.ShadowOrigin, m_ShadowOrigin);
+                cmb.SetComputeVectorArrayParam(cs, Props.ShadowFwd, m_ShadowFwd);
+                cmb.SetComputeVectorArrayParam(cs, Props.ShadowRight, m_ShadowRight);
+                cmb.SetComputeVectorArrayParam(cs, Props.ShadowUp, m_ShadowUp);
+
+                cmb.SetComputeBufferParam(cs, m_KernelClearShadow, Props.ShadowMap, m_GpuShadowMap);
+                cmb.DispatchCompute(cs, m_KernelClearShadow, (clearCount + 1023) / 1024, 1, 1);
+
+                cmb.SetComputeBufferParam(cs, m_KernelRasterShadow, Props.SplatPos, m_GpuPosData);
+                cmb.SetComputeBufferParam(cs, m_KernelRasterShadow, Props.SplatOther, m_GpuOtherData);
+                cmb.SetComputeBufferParam(cs, m_KernelRasterShadow, Props.ShadowMap, m_GpuShadowMap);
+                cmb.DispatchCompute(cs, m_KernelRasterShadow, (m_SplatCount + 255) / 256, activeShadowSlices, 1);
+            }
+            else
+            {
+                cmb.SetComputeIntParam(cs, Props.EnableShadows, 0);
+            }
+            cmb.SetComputeBufferParam(cs, kKernelCalcViewData, Props.ShadowMap, m_GpuShadowMap);
 
             cs.GetKernelThreadGroupSizes(kKernelCalcViewData, out uint gsX, out _, out _);
             cmb.DispatchCompute(cs, kKernelCalcViewData, (m_SplatCount + (int)gsX - 1)/(int)gsX, 1, 1);
+        }
+
+        // IC: monta projecao em perspectiva de uma luz pontual olhando para o centro do objeto
+        void SetupPointShadowSlice(int slice, Vector3 lightPosObj, Vector3 boundsCenter, float boundsRadius)
+        {
+            Vector3 toCenter = boundsCenter - lightPosObj;
+            float dist = toCenter.magnitude;
+            Vector3 fwd = dist > 1e-4f ? toCenter / dist : new Vector3(0f, 0f, -1f);
+            Vector3 upRef = Mathf.Abs(fwd.z) < 0.9f ? new Vector3(0f, 0f, 1f) : new Vector3(0f, 1f, 0f);
+            Vector3 right = Vector3.Cross(upRef, fwd).normalized;
+            Vector3 up = Vector3.Cross(fwd, right).normalized;
+
+            float tanHalfFov = Mathf.Clamp((boundsRadius * 1.08f) / Mathf.Max(dist - boundsRadius, 0.25f), 0.05f, 2.5f);
+            float texelScale = (kShadowRes * 0.5f) / tanHalfFov;
+            m_ShadowOrigin[slice] = new Vector4(lightPosObj.x, lightPosObj.y, lightPosObj.z, 1f);
+            m_ShadowFwd[slice] = new Vector4(fwd.x, fwd.y, fwd.z, texelScale);
+            m_ShadowRight[slice] = right / tanHalfFov;
+            m_ShadowUp[slice] = up / tanHalfFov;
+        }
+
+        // IC: monta projecao ortografica para luz direcional (ex.: sol do preset EnvSH)
+        void SetupDirShadowSlice(int slice, Vector3 lightDirObj, Vector3 boundsCenter, float boundsRadius)
+        {
+            Vector3 fwd = (-lightDirObj).normalized;
+            Vector3 upRef = Mathf.Abs(fwd.z) < 0.9f ? new Vector3(0f, 0f, 1f) : new Vector3(0f, 1f, 0f);
+            Vector3 right = Vector3.Cross(upRef, fwd).normalized;
+            Vector3 up = Vector3.Cross(fwd, right).normalized;
+
+            float halfSize = Mathf.Max(boundsRadius * 1.08f, 0.1f);
+            Vector3 origin = boundsCenter - fwd * (boundsRadius * 1.5f);
+            float texelScale = (kShadowRes * 0.5f) / halfSize;
+            m_ShadowOrigin[slice] = new Vector4(origin.x, origin.y, origin.z, 0f);
+            m_ShadowFwd[slice] = new Vector4(fwd.x, fwd.y, fwd.z, texelScale);
+            m_ShadowRight[slice] = right / halfSize;
+            m_ShadowUp[slice] = up / halfSize;
         }
 
         public void Update()
