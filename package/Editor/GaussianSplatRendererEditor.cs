@@ -128,6 +128,12 @@ namespace GaussianSplatting.Editor
             serializedObject.ApplyModifiedProperties();
             if (GUILayout.Button("Reload") || sourceChanged)
                 foreach (var obj in targets) ((GaussianSplatRenderer)obj).Reload();
+            // IC: botao rapido para adicionar o controlador de demonstracao (teclas 1-6 + rotacao das luzes)
+            if (targets.Length == 1 && gs.GetComponent<ICRelightDemo>() == null)
+            {
+                if (GUILayout.Button("IC: Ativar Modo Demo (Teclas 1-6 + Animacao)"))
+                    Undo.AddComponent<ICRelightDemo>(gs.gameObject);
+            }
             if (validAndEnabled && targets.Length == 1)
             {
                 if (gs.isLoading) EditorGUILayout.LabelField("Loading...");
