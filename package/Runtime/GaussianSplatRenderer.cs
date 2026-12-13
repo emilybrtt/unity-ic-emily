@@ -520,6 +520,25 @@ namespace GaussianSplatting.Runtime
         readonly Vector4[] m_EnvSH = new Vector4[9];
         readonly Vector4[] m_EnvKeySH = new Vector4[9];
 
+        // IC: injecao direta de HE estimados por imagem/webcam/CNN + direcao da fonte dominante para sombra e explicabilidade
+        bool m_HasExternalEnvSH;
+        readonly Vector4[] m_ExternalAmbientSH = new Vector4[9];
+        readonly Vector4[] m_ExternalKeySH = new Vector4[9];
+        Vector3 m_ExternalKeyDirWorld = Vector3.up;
+
+        public void SetExternalEnvSH(Vector4[] ambientSH9, Vector4[] keySH9, Vector3 keyDirWorld)
+        {
+            if (ambientSH9 == null || ambientSH9.Length < 9) return;
+            m_HasExternalEnvSH = true;
+            Array.Copy(ambientSH9, m_ExternalAmbientSH, 9);
+            if (keySH9 != null && keySH9.Length >= 9) Array.Copy(keySH9, m_ExternalKeySH, 9);
+            else Array.Clear(m_ExternalKeySH, 0, 9);
+            m_ExternalKeyDirWorld = keyDirWorld.sqrMagnitude > 1e-6f ? keyDirWorld.normalized : Vector3.up;
+        }
+
+        public void ClearExternalEnvSH() => m_HasExternalEnvSH = false;
+        public bool hasExternalEnvSH => m_HasExternalEnvSH;
+
         // IC: Shadow Map de Gaussianas em tempo real (512x512 por luz ativa, compute shader)
         public const int kShadowRes = 512;
         public const int kMaxShadowSlices = kMaxPointLights + 1;
@@ -534,6 +553,26 @@ namespace GaussianSplatting.Runtime
         readonly Vector4[] m_ShadowUp = new Vector4[kMaxShadowSlices];
         int m_KernelClearShadow = -1;
         int m_KernelRasterShadow = -1;
+
+        // IC: Radiosidade Volumetrica / Subsurface Scattering em Watts entre Gaussianas (24^3 celulas)
+        public const int kRadRes = 24;
+        public const int kRadTotalCells = kRadRes * kRadRes * kRadRes;
+        [Range(0, 24)] [Tooltip("Numero de saltos de propagacao de Watts entre Gaussianas internas (0 = desligado, 16 = atravessa o volume)")]
+        public int m_RadiosityBounces = 0;
+        [Range(0f, 6f)] [Tooltip("Intensidade da luz transmitida/espalhada por Subsurface Scattering")]
+        public float m_SubsurfaceStrength = 2.4f;
+        [Range(0.2f, 1.5f)] [Tooltip("Eficiencia de transmissao entre bolinhas vizinhas")]
+        public float m_SubsurfaceThroughput = 1.18f;
+        [Range(0.5f, 20f)] [Tooltip("Coeficiente de extincao da penetracao direta na casca (Beer-Lambert)")]
+        public float m_SubsurfaceExtinction = 6.0f;
+        GraphicsBuffer m_GpuRadDirectAccum;
+        GraphicsBuffer m_GpuRadMediumAccum;
+        GraphicsBuffer m_GpuRadPing;
+        GraphicsBuffer m_GpuRadPong;
+        ComputeShader m_CsRadiosity;
+        int m_KernelClearRad = -1;
+        int m_KernelInjectRad = -1;
+        int m_KernelBounceRad = -1;
 
         int m_SplatCount;
         GraphicsBuffer m_GpuPosData;
@@ -585,6 +624,20 @@ namespace GaussianSplatting.Runtime
             public static readonly int EnableShadows = Shader.PropertyToID("_EnableShadows");
             public static readonly int ShadowClearCount = Shader.PropertyToID("_ShadowClearCount");
             public static readonly int ShadowBias = Shader.PropertyToID("_ShadowBias");
+            // IC: propriedades de Radiosidade Volumetrica / SSS em Watts
+            public static readonly int RadDirectAccum = Shader.PropertyToID("_RadDirectAccum");
+            public static readonly int RadMediumAccum = Shader.PropertyToID("_RadMediumAccum");
+            public static readonly int RadFieldSrc = Shader.PropertyToID("_RadFieldSrc");
+            public static readonly int RadFieldDst = Shader.PropertyToID("_RadFieldDst");
+            public static readonly int RadFieldRead = Shader.PropertyToID("_RadFieldRead");
+            public static readonly int ShadowMapRead = Shader.PropertyToID("_ShadowMapRead");
+            public static readonly int RadGridMin = Shader.PropertyToID("_RadGridMin");
+            public static readonly int RadGridInvSize = Shader.PropertyToID("_RadGridInvSize");
+            public static readonly int RadiosityBounces = Shader.PropertyToID("_RadiosityBounces");
+            public static readonly int RadBounceStep = Shader.PropertyToID("_RadBounceStep");
+            public static readonly int SubsurfaceStrength = Shader.PropertyToID("_SubsurfaceStrength");
+            public static readonly int SubsurfaceThroughput = Shader.PropertyToID("_SubsurfaceThroughput");
+            public static readonly int SubsurfaceExtinction = Shader.PropertyToID("_SubsurfaceExtinction");
             public static readonly int SHCoefficients = Shader.PropertyToID("_SHCoefficients");
             public static readonly int SplatViewData = Shader.PropertyToID("_SplatViewData");
             public static readonly int SplatOffset = Shader.PropertyToID("_SplatOffset");
@@ -742,6 +795,10 @@ namespace GaussianSplatting.Runtime
             DisposeBuffer(ref m_GpuSHData);
             DisposeBuffer(ref m_GpuMaterialData);
             DisposeBuffer(ref m_GpuShadowMap);
+            DisposeBuffer(ref m_GpuRadDirectAccum);
+            DisposeBuffer(ref m_GpuRadMediumAccum);
+            DisposeBuffer(ref m_GpuRadPing);
+            DisposeBuffer(ref m_GpuRadPong);
             m_HasMaterial = false;
 
             m_SplatCount = 0;
@@ -817,21 +874,15 @@ namespace GaussianSplatting.Runtime
             cmb.SetComputeIntParam(cs, Props.LightCount, lightCount);
             cmb.SetComputeFloatParam(cs, Props.Ambient, m_Ambient);
 
-            // IC: extrai os 9 coeficientes RGB (L0, L1, L2) do preset giratorio ou de RenderSettings.ambientProbe
-            SphericalHarmonicsL2 envProbe;
-            SphericalHarmonicsL2 envKeyProbe = new SphericalHarmonicsL2();
+            // IC: extrai os 9 coeficientes RGB (L0, L1, L2) de estimador externo (XAI/camera), preset ou RenderSettings.ambientProbe
             int activeShadowSlices = lightCount;
             bool hasKeyShadow = false;
             Vector3 keyDirWorld = Vector3.up;
-            if (m_EnvSHUsePreset)
+            if (m_HasExternalEnvSH)
             {
-                envProbe = new SphericalHarmonicsL2();
-                float rad = m_EnvSHRotation * Mathf.Deg2Rad;
-                keyDirWorld = new Vector3(Mathf.Cos(rad) * 0.85f, 0.52f, Mathf.Sin(rad) * 0.85f).normalized;
-                Vector3 fillDir = new Vector3(-Mathf.Cos(rad) * 0.85f, -0.35f, -Mathf.Sin(rad) * 0.85f).normalized;
-                envProbe.AddAmbientLight(new Color(0.06f, 0.07f, 0.10f));
-                envProbe.AddDirectionalLight(fillDir, new Color(0.15f, 0.55f, 1.0f), 0.7f);  // contra-luz azul fria oposta
-                envKeyProbe.AddDirectionalLight(keyDirWorld, new Color(1.0f, 0.55f, 0.15f), 1.3f); // sol quente separado para receber sombra
+                Array.Copy(m_ExternalAmbientSH, m_EnvSH, 9);
+                Array.Copy(m_ExternalKeySH, m_EnvKeySH, 9);
+                keyDirWorld = m_ExternalKeyDirWorld;
                 hasKeyShadow = true;
                 if (useShadows && m_MaterialView == MaterialView.EnvSH)
                 {
@@ -842,12 +893,34 @@ namespace GaussianSplatting.Runtime
             }
             else
             {
-                envProbe = RenderSettings.ambientProbe;
-            }
-            for (int i = 0; i < 9; ++i)
-            {
-                m_EnvSH[i] = new Vector4(envProbe[0, i], envProbe[1, i], envProbe[2, i], 0f);
-                m_EnvKeySH[i] = new Vector4(envKeyProbe[0, i], envKeyProbe[1, i], envKeyProbe[2, i], 0f);
+                SphericalHarmonicsL2 envProbe;
+                SphericalHarmonicsL2 envKeyProbe = new SphericalHarmonicsL2();
+                if (m_EnvSHUsePreset)
+                {
+                    envProbe = new SphericalHarmonicsL2();
+                    float rad = m_EnvSHRotation * Mathf.Deg2Rad;
+                    keyDirWorld = new Vector3(Mathf.Cos(rad) * 0.85f, 0.52f, Mathf.Sin(rad) * 0.85f).normalized;
+                    Vector3 fillDir = new Vector3(-Mathf.Cos(rad) * 0.85f, -0.35f, -Mathf.Sin(rad) * 0.85f).normalized;
+                    envProbe.AddAmbientLight(new Color(0.06f, 0.07f, 0.10f));
+                    envProbe.AddDirectionalLight(fillDir, new Color(0.15f, 0.55f, 1.0f), 0.7f);  // contra-luz azul fria oposta
+                    envKeyProbe.AddDirectionalLight(keyDirWorld, new Color(1.0f, 0.55f, 0.15f), 1.3f); // sol quente separado para receber sombra
+                    hasKeyShadow = true;
+                    if (useShadows && m_MaterialView == MaterialView.EnvSH)
+                    {
+                        Vector3 keyDirObj = matW2O.MultiplyVector(keyDirWorld).normalized;
+                        SetupDirShadowSlice(activeShadowSlices, keyDirObj, boundsCenter, boundsRadius);
+                        ++activeShadowSlices;
+                    }
+                }
+                else
+                {
+                    envProbe = RenderSettings.ambientProbe;
+                }
+                for (int i = 0; i < 9; ++i)
+                {
+                    m_EnvSH[i] = new Vector4(envProbe[0, i], envProbe[1, i], envProbe[2, i], 0f);
+                    m_EnvKeySH[i] = new Vector4(envKeyProbe[0, i], envKeyProbe[1, i], envKeyProbe[2, i], 0f);
+                }
             }
             cmb.SetComputeVectorArrayParam(cs, Props.EnvSH, m_EnvSH);
             cmb.SetComputeVectorArrayParam(cs, Props.EnvKeySH, m_EnvKeySH);
@@ -886,6 +959,91 @@ namespace GaussianSplatting.Runtime
                 cmb.SetComputeIntParam(cs, Props.EnableShadows, 0);
             }
             cmb.SetComputeBufferParam(cs, kKernelCalcViewData, Props.ShadowMap, m_GpuShadowMap);
+
+            // IC: despacha Radiosidade Volumetrica no shader dedicado ICRadiosity (respeita limite de 8 UAVs)
+            m_GpuRadPing ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, kRadTotalCells, 16) { name = "GaussianRadPing" };
+            GraphicsBuffer finalRadBuf = m_GpuRadPing;
+            if (!m_CsRadiosity) m_CsRadiosity = Resources.Load<ComputeShader>("ICRadiosity");
+            if (isRelighting && m_RadiosityBounces > 0 && m_CsRadiosity != null)
+            {
+                m_GpuRadDirectAccum ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, kRadTotalCells * 4, 4) { name = "GaussianRadDirect" };
+                m_GpuRadMediumAccum ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, kRadTotalCells * 4, 4) { name = "GaussianRadMedium" };
+                m_GpuRadPong ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, kRadTotalCells, 16) { name = "GaussianRadPong" };
+
+                if (m_KernelClearRad < 0) m_KernelClearRad = m_CsRadiosity.FindKernel("CSClearRadiosity");
+                if (m_KernelInjectRad < 0) m_KernelInjectRad = m_CsRadiosity.FindKernel("CSInjectRadiosity");
+                if (m_KernelBounceRad < 0) m_KernelBounceRad = m_CsRadiosity.FindKernel("CSBounceRadiosity");
+
+                Vector3 bSize = Vector3.Max(localBounds.size, Vector3.one * 0.1f);
+                Vector3 margin = bSize * 0.06f;
+                Vector3 gMin = localBounds.min - margin;
+                Vector3 gSize = bSize + margin * 2f;
+                Vector4 gMin4 = new Vector4(gMin.x, gMin.y, gMin.z, 0f);
+                Vector4 gInv4 = new Vector4(1f / gSize.x, 1f / gSize.y, 1f / gSize.z, 0f);
+
+                cmb.SetComputeVectorParam(cs, Props.RadGridMin, gMin4);
+                cmb.SetComputeVectorParam(cs, Props.RadGridInvSize, gInv4);
+                cmb.SetComputeIntParam(cs, Props.RadiosityBounces, m_RadiosityBounces);
+                cmb.SetComputeFloatParam(cs, Props.SubsurfaceStrength, m_SubsurfaceStrength);
+
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.SplatCount, m_SplatCount);
+                cmb.SetComputeFloatParam(m_CsRadiosity, Props.SplatOpacityScale, m_OpacityScale);
+                cmb.SetComputeMatrixParam(m_CsRadiosity, Props.MatrixWorldToObject, matW2O);
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.MaterialView, (int)m_MaterialView);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.LightPos, m_LightPos);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.LightColor, m_LightColor);
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.LightCount, lightCount);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.EnvKeySH, m_EnvKeySH);
+                cmb.SetComputeVectorParam(m_CsRadiosity, Props.EnvKeyDirWorld, new Vector4(keyDirWorld.x, keyDirWorld.y, keyDirWorld.z, 0f));
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.EnvSHOrder, m_EnvSHOrder);
+                cmb.SetComputeFloatParam(m_CsRadiosity, Props.EnvSHIntensity, m_EnvSHIntensity);
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.EnvSHHasKeyShadow, hasKeyShadow ? 1 : 0);
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.EnvSunShadowSlice, lightCount);
+                cmb.SetComputeIntParam(m_CsRadiosity, Props.EnableShadows, useShadows ? 1 : 0);
+                cmb.SetComputeFloatParam(m_CsRadiosity, Props.ShadowBias, m_ShadowBias);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.ShadowOrigin, m_ShadowOrigin);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.ShadowFwd, m_ShadowFwd);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.ShadowRight, m_ShadowRight);
+                cmb.SetComputeVectorArrayParam(m_CsRadiosity, Props.ShadowUp, m_ShadowUp);
+                cmb.SetComputeVectorParam(m_CsRadiosity, Props.RadGridMin, gMin4);
+                cmb.SetComputeVectorParam(m_CsRadiosity, Props.RadGridInvSize, gInv4);
+                cmb.SetComputeFloatParam(m_CsRadiosity, Props.SubsurfaceThroughput, m_SubsurfaceThroughput);
+                cmb.SetComputeFloatParam(m_CsRadiosity, Props.SubsurfaceExtinction, m_SubsurfaceExtinction);
+
+                int radGroups = (kRadTotalCells + 255) / 256;
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelClearRad, Props.RadDirectAccum, m_GpuRadDirectAccum);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelClearRad, Props.RadMediumAccum, m_GpuRadMediumAccum);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelClearRad, Props.RadFieldSrc, m_GpuRadPing);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelClearRad, Props.RadFieldDst, m_GpuRadPong);
+                cmb.DispatchCompute(m_CsRadiosity, m_KernelClearRad, radGroups, 1, 1);
+
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelInjectRad, Props.SplatPos, m_GpuPosData);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelInjectRad, Props.SplatOther, m_GpuOtherData);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelInjectRad, Props.SplatMaterial, m_GpuMaterialData);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelInjectRad, Props.ShadowMapRead, m_GpuShadowMap);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelInjectRad, Props.RadDirectAccum, m_GpuRadDirectAccum);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelInjectRad, Props.RadMediumAccum, m_GpuRadMediumAccum);
+                cmb.DispatchCompute(m_CsRadiosity, m_KernelInjectRad, (m_SplatCount + 255) / 256, 1, 1);
+
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelBounceRad, Props.RadDirectAccum, m_GpuRadDirectAccum);
+                cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelBounceRad, Props.RadMediumAccum, m_GpuRadMediumAccum);
+                for (int step = 0; step <= m_RadiosityBounces; ++step)
+                {
+                    bool even = (step % 2) == 0;
+                    GraphicsBuffer srcBuf = even ? m_GpuRadPong : m_GpuRadPing;
+                    GraphicsBuffer dstBuf = even ? m_GpuRadPing : m_GpuRadPong;
+                    cmb.SetComputeIntParam(m_CsRadiosity, Props.RadBounceStep, step);
+                    cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelBounceRad, Props.RadFieldSrc, srcBuf);
+                    cmb.SetComputeBufferParam(m_CsRadiosity, m_KernelBounceRad, Props.RadFieldDst, dstBuf);
+                    cmb.DispatchCompute(m_CsRadiosity, m_KernelBounceRad, radGroups, 1, 1);
+                    finalRadBuf = dstBuf;
+                }
+            }
+            else
+            {
+                cmb.SetComputeIntParam(cs, Props.RadiosityBounces, 0);
+            }
+            cmb.SetComputeBufferParam(cs, kKernelCalcViewData, Props.RadFieldRead, finalRadBuf);
 
             cs.GetKernelThreadGroupSizes(kKernelCalcViewData, out uint gsX, out _, out _);
             cmb.DispatchCompute(cs, kKernelCalcViewData, (m_SplatCount + (int)gsX - 1)/(int)gsX, 1, 1);

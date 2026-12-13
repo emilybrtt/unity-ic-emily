@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT
+// IC: Compute shader dedicado para Radiosidade Volumetrica Discreta em Watts (4 UAVs, respeitando o limite de 8 do D3D12)
+
+#pragma kernel CSClearRadiosity
+#pragma kernel CSInjectRadiosity
+#pragma kernel CSBounceRadiosity
+
+#define SHADER_STAGE_COMPUTE
+#include "GaussianSplatting.hlsl"
+
+#define IC_PI 3.14159265
+#define SHADOW_RES 512
+#define MAX_SHADOW_SLICES 9
+#define MAX_POINT_LIGHTS 8
+#define RAD_RES 24
+#define RAD_TOTAL_CELLS (RAD_RES * RAD_RES * RAD_RES)
+
+// Somente leitura (SRV) — nao consome slots de UAV!
+ByteAddressBuffer _SplatMaterial;
+StructuredBuffer<uint> _ShadowMapRead;
+
+// 4 UAVs ao todo neste shader (D3D12 permite ate 8)
+RWStructuredBuffer<uint> _RadDirectAccum;
+RWStructuredBuffer<uint> _RadMediumAccum;
+RWStructuredBuffer<float4> _RadFieldSrc;
+RWStructuredBuffer<float4> _RadFieldDst;
+
+uint _SplatCount;
+float _SplatOpacityScale;
+float4x4 _MatrixWorldToObject;
+
+uint _MaterialView;
+float4 _LightPos[MAX_POINT_LIGHTS];
+float4 _LightColor[MAX_POINT_LIGHTS];
+uint _LightCount;
+
+float4 _EnvKeySH[9];
+float4 _EnvKeyDirWorld;
+uint _EnvSHOrder;
+float _EnvSHIntensity;
+uint _EnvSHHasKeyShadow;
+uint _EnvSunShadowSlice;
+
+float4 _ShadowOrigin[MAX_SHADOW_SLICES];
+float4 _ShadowFwd[MAX_SHADOW_SLICES];
+float4 _ShadowRight[MAX_SHADOW_SLICES];
+float4 _ShadowUp[MAX_SHADOW_SLICES];
+uint _EnableShadows;
+float _ShadowBias;
+
+float4 _RadGridMin;
+float4 _RadGridInvSize;
+uint _RadBounceStep;
+float _SubsurfaceThroughput;
+float _SubsurfaceExtinction;
+
+uint RadCellIndex(int3 c)
+{
+    return (uint)((c.z * RAD_RES + c.y) * RAD_RES + c.x);
+}
+
+float3 LoadMaterialAlbedo(uint idx)
+{
+    return asfloat(_SplatMaterial.Load3(idx * 32 + 12));
+}
+
+float3 EvalKeySH(float4 sh[9], float3 n, uint order)
+{
+    float3 irr = sh[0].rgb;
+    if (order >= 1)
+        irr += sh[1].rgb * n.y + sh[2].rgb * n.z + sh[3].rgb * n.x;
+    if (order >= 2)
+    {
+        irr += sh[4].rgb * (n.x * n.y)
+             + sh[5].rgb * (n.y * n.z)
+             + sh[6].rgb * (3.0 * n.z * n.z - 1.0)
+             + sh[7].rgb * (n.x * n.z)
+             + sh[8].rgb * (n.x * n.x - n.y * n.y);
+    }
+    return max(irr, 0.0);
+}
+
+float SamplePenetrationTransmittance(uint slice, float3 pos)
+{
+    if (_EnableShadows == 0)
+        return 1.0;
+    float4 orig = _ShadowOrigin[slice];
+    float4 fwd  = _ShadowFwd[slice];
+    float3 rel  = pos - orig.xyz;
+    float z     = dot(rel, fwd.xyz);
+    if (z <= 0.05)
+        return 0.0;
+    float invZ = orig.w > 0.5 ? rcp(z) : 1.0;
+    float2 ndc = float2(dot(rel, _ShadowRight[slice].xyz), dot(rel, _ShadowUp[slice].xyz)) * invZ;
+    if (any(abs(ndc) > 1.0))
+        return 0.0;
+    float dist = orig.w > 0.5 ? length(rel) : z;
+    int2 pix = clamp(int2((ndc * 0.5 + 0.5) * SHADOW_RES), 0, SHADOW_RES - 1);
+    float closestDist = asfloat(_ShadowMapRead[slice * (SHADOW_RES * SHADOW_RES) + pix.y * SHADOW_RES + pix.x]);
+    float depthInside = max(0.0, dist - closestDist - _ShadowBias * 1.5);
+    return exp(-_SubsurfaceExtinction * depthInside);
+}
+
+[numthreads(256, 1, 1)]
+void CSClearRadiosity(uint3 id : SV_DispatchThreadID)
+{
+    uint c = id.x;
+    if (c >= RAD_TOTAL_CELLS)
+        return;
+    uint b4 = c * 4;
+    _RadDirectAccum[b4 + 0] = 0;
+    _RadDirectAccum[b4 + 1] = 0;
+    _RadDirectAccum[b4 + 2] = 0;
+    _RadDirectAccum[b4 + 3] = 0;
+    _RadMediumAccum[b4 + 0] = 0;
+    _RadMediumAccum[b4 + 1] = 0;
+    _RadMediumAccum[b4 + 2] = 0;
+    _RadMediumAccum[b4 + 3] = 0;
+    _RadFieldSrc[c] = 0;
+    _RadFieldDst[c] = 0;
+}
+
+[numthreads(256, 1, 1)]
+void CSInjectRadiosity(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _SplatCount)
+        return;
+
+    SplatData splat = LoadSplatGeometry(idx);
+    float opa = splat.opacity * _SplatOpacityScale;
+    if (opa < 0.05)
+        return;
+
+    float3 albedo = LoadMaterialAlbedo(idx);
+    int3 cell = clamp(int3((splat.pos - _RadGridMin.xyz) * _RadGridInvSize.xyz * RAD_RES), 0, RAD_RES - 1);
+    uint c = RadCellIndex(cell);
+    uint b4 = c * 4;
+
+    float3 directWatts = 0;
+    for (uint k = 0; k < _LightCount; ++k)
+    {
+        float3 toLight = _LightPos[k].xyz - splat.pos;
+        float dist2 = max(dot(toLight, toLight), 0.04);
+        float trans = SamplePenetrationTransmittance(k, splat.pos);
+        directWatts += (_LightColor[k].rgb / dist2) * trans;
+    }
+    if (_MaterialView == 5 && _EnvSHHasKeyShadow != 0)
+    {
+        float transSun = SamplePenetrationTransmittance(_EnvSunShadowSlice, splat.pos);
+        directWatts += EvalKeySH(_EnvKeySH, _EnvKeyDirWorld.xyz, _EnvSHOrder) * (_EnvSHIntensity * IC_PI * transSun);
+    }
+
+    float3 scattered0 = clamp(directWatts * albedo, 0.0, 250.0);
+    InterlockedAdd(_RadDirectAccum[b4 + 0], (uint)(scattered0.r * 512.0));
+    InterlockedAdd(_RadDirectAccum[b4 + 1], (uint)(scattered0.g * 512.0));
+    InterlockedAdd(_RadDirectAccum[b4 + 2], (uint)(scattered0.b * 512.0));
+    InterlockedAdd(_RadDirectAccum[b4 + 3], 1u);
+
+    InterlockedAdd(_RadMediumAccum[b4 + 0], (uint)(saturate(albedo.r) * 1024.0));
+    InterlockedAdd(_RadMediumAccum[b4 + 1], (uint)(saturate(albedo.g) * 1024.0));
+    InterlockedAdd(_RadMediumAccum[b4 + 2], (uint)(saturate(albedo.b) * 1024.0));
+}
+
+[numthreads(256, 1, 1)]
+void CSBounceRadiosity(uint3 id : SV_DispatchThreadID)
+{
+    uint c = id.x;
+    if (c >= RAD_TOTAL_CELLS)
+        return;
+
+    uint b4 = c * 4;
+    uint count = _RadDirectAccum[b4 + 3];
+    if (count == 0)
+    {
+        _RadFieldDst[c] = 0;
+        return;
+    }
+
+    float invCount = rcp((float)count);
+    float3 direct = float3(_RadDirectAccum[b4 + 0], _RadDirectAccum[b4 + 1], _RadDirectAccum[b4 + 2]) * (invCount / 512.0);
+    if (_RadBounceStep == 0)
+    {
+        _RadFieldDst[c] = float4(direct, 1.0);
+        return;
+    }
+
+    float3 medAlb = float3(_RadMediumAccum[b4 + 0], _RadMediumAccum[b4 + 1], _RadMediumAccum[b4 + 2]) * (invCount / 1024.0);
+    int iz = (int)(c / (RAD_RES * RAD_RES));
+    int rem = (int)(c - iz * (RAD_RES * RAD_RES));
+    int iy = rem / RAD_RES;
+    int ix = rem - iy * RAD_RES;
+
+    float3 neighborWatts = 0;
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        int nz = iz + dz;
+        if (nz < 0 || nz >= RAD_RES) continue;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            int ny = iy + dy;
+            if (ny < 0 || ny >= RAD_RES) continue;
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                int nx = ix + dx;
+                if (nx < 0 || nx >= RAD_RES) continue;
+                float dist2 = (float)(dx * dx + dy * dy + dz * dz);
+                uint nc = RadCellIndex(int3(nx, ny, nz));
+                neighborWatts += _RadFieldSrc[nc].rgb * rcp(dist2);
+            }
+        }
+    }
+
+    float3 mediumTransfer = pow(saturate(medAlb * _SubsurfaceThroughput), 0.75) * 0.92;
+    float3 totalWatts = max(direct * 0.5, mediumTransfer * (neighborWatts * (1.0 / 14.666667)));
+    _RadFieldDst[c] = float4(totalWatts, 1.0);
+}

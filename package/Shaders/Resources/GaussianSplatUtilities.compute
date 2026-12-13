@@ -108,6 +108,46 @@ uint _EnableShadows;
 uint _ShadowClearCount;
 float _ShadowBias;
 
+// IC: leitura somente-SRV do campo de Radiosidade Volumetrica (0 UAVs extras!)
+#define RAD_RES 24
+StructuredBuffer<float4> _RadFieldRead;
+float4 _RadGridMin;
+float4 _RadGridInvSize;
+uint _RadiosityBounces;
+float _SubsurfaceStrength;
+
+uint RadCellIndex(int3 c)
+{
+    return (uint)((c.z * RAD_RES + c.y) * RAD_RES + c.x);
+}
+
+// IC: interpolacao trilinear do campo de radiosidade (Watts espalhados pelas bolinhas internas vizinhas)
+float3 SampleRadiosityField(float3 pos)
+{
+    if (_RadiosityBounces == 0)
+        return 0.0;
+    float3 uvw = (pos - _RadGridMin.xyz) * _RadGridInvSize.xyz * RAD_RES - 0.5;
+    int3 c0 = int3(floor(uvw));
+    float3 f = frac(uvw);
+    int3 p0 = clamp(c0, 0, RAD_RES - 1);
+    int3 p1 = clamp(c0 + 1, 0, RAD_RES - 1);
+
+    float3 v000 = _RadFieldRead[RadCellIndex(int3(p0.x, p0.y, p0.z))].rgb;
+    float3 v100 = _RadFieldRead[RadCellIndex(int3(p1.x, p0.y, p0.z))].rgb;
+    float3 v010 = _RadFieldRead[RadCellIndex(int3(p0.x, p1.y, p0.z))].rgb;
+    float3 v110 = _RadFieldRead[RadCellIndex(int3(p1.x, p1.y, p0.z))].rgb;
+    float3 v001 = _RadFieldRead[RadCellIndex(int3(p0.x, p0.y, p1.z))].rgb;
+    float3 v101 = _RadFieldRead[RadCellIndex(int3(p1.x, p0.y, p1.z))].rgb;
+    float3 v011 = _RadFieldRead[RadCellIndex(int3(p0.x, p1.y, p1.z))].rgb;
+    float3 v111 = _RadFieldRead[RadCellIndex(int3(p1.x, p1.y, p1.z))].rgb;
+
+    float3 vx00 = lerp(v000, v100, f.x);
+    float3 vx10 = lerp(v010, v110, f.x);
+    float3 vx01 = lerp(v001, v101, f.x);
+    float3 vx11 = lerp(v011, v111, f.x);
+    return lerp(lerp(vx00, vx10, f.y), lerp(vx01, vx11, f.y), f.z);
+}
+
 // IC: avalia E(n)/pi a partir de 9 coeficientes de HE (Ramamoorthi & Hanrahan, 2001)
 float3 EvalEnvSH(float4 sh[9], float3 n, uint order)
 {
@@ -350,20 +390,29 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
                 if (_MaterialView == 1) col.rgb = mat.albedo;
                 else if (_MaterialView == 2) col.rgb = mat.normal * 0.5 + 0.5; // [-1,1] -> [0,1]
                 else if (_MaterialView == 3) col.rgb = mat.roughness;
-                else if (_MaterialView == 4) col.rgb = LinearToSRGB(ShadePointLights(splat.pos, objViewDir, mat));
+                else if (_MaterialView == 4)
+                {
+                    float3 directLit = ShadePointLights(splat.pos, objViewDir, mat);
+                    float3 sss = SampleRadiosityField(splat.pos) * (mat.albedo / IC_PI) * _SubsurfaceStrength;
+                    // IC: mistura suave evitando estourar pixels ja iluminados diretamente
+                    col.rgb = LinearToSRGB(directLit + sss * rcp(1.0 + 2.0 * dot(directLit, float3(0.333, 0.333, 0.333))));
+                }
                 else
                 {
-                    // IC: modo EnvSH — transforma normal para o mundo e aplica HE L0/L1/L2 + sombra do sol + luzes pontuais
+                    // IC: modo EnvSH — transforma normal para o mundo e aplica HE L0/L1/L2 + sombra do sol + luzes pontuais + SSS
                     float3 worldNormal = normalize(mul(mat.normal, (float3x3)_MatrixWorldToObject));
                     float3 envIrr = EvalEnvSH(_EnvSH, worldNormal, _EnvSHOrder);
+                    float sunVis = 1.0;
                     if (_EnvSHHasKeyShadow != 0)
                     {
                         float n_l_sun = max(dot(worldNormal, _EnvKeyDirWorld.xyz), 0.0);
-                        float sunVis = SampleShadow(_EnvSunShadowSlice, splat.pos, n_l_sun);
+                        sunVis = SampleShadow(_EnvSunShadowSlice, splat.pos, n_l_sun);
                         envIrr += sunVis * EvalEnvSH(_EnvKeySH, worldNormal, _EnvSHOrder);
                     }
                     float3 envDiffuse = mat.albedo * envIrr * _EnvSHIntensity;
-                    col.rgb = LinearToSRGB(envDiffuse + ShadeDirectPointLights(splat.pos, objViewDir, mat));
+                    float3 directLit = envDiffuse + ShadeDirectPointLights(splat.pos, objViewDir, mat);
+                    float3 sss = SampleRadiosityField(splat.pos) * (mat.albedo / IC_PI) * _SubsurfaceStrength;
+                    col.rgb = LinearToSRGB(directLit + sss * rcp(1.0 + 2.5 * dot(directLit, float3(0.333, 0.333, 0.333))));
                 }
             }
             

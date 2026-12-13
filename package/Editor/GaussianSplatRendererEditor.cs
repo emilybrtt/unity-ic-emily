@@ -28,6 +28,11 @@ namespace GaussianSplatting.Editor
         SerializedProperty m_PropEnvSHIntensity;
         SerializedProperty m_PropEnableShadows;
         SerializedProperty m_PropShadowBias;
+        // IC: controles de Radiosidade Volumetrica / Subsurface Scattering
+        SerializedProperty m_PropRadiosityBounces;
+        SerializedProperty m_PropSubsurfaceStrength;
+        SerializedProperty m_PropSubsurfaceThroughput;
+        SerializedProperty m_PropSubsurfaceExtinction;
 
         readonly Utils.FilePickerControl m_FilePicker = new();
         int m_CameraIndex = 0;
@@ -49,6 +54,10 @@ namespace GaussianSplatting.Editor
             m_PropEnvSHIntensity = serializedObject.FindProperty("m_EnvSHIntensity");
             m_PropEnableShadows = serializedObject.FindProperty("m_EnableShadows");
             m_PropShadowBias = serializedObject.FindProperty("m_ShadowBias");
+            m_PropRadiosityBounces = serializedObject.FindProperty("m_RadiosityBounces");
+            m_PropSubsurfaceStrength = serializedObject.FindProperty("m_SubsurfaceStrength");
+            m_PropSubsurfaceThroughput = serializedObject.FindProperty("m_SubsurfaceThroughput");
+            m_PropSubsurfaceExtinction = serializedObject.FindProperty("m_SubsurfaceExtinction");
         }
 
         public override bool RequiresConstantRepaint() => ((GaussianSplatRenderer)target).isLoading || m_WasLoading;
@@ -90,20 +99,29 @@ namespace GaussianSplatting.Editor
             EditorGUILayout.PropertyField(m_PropOpacityScale);
             EditorGUILayout.PropertyField(m_PropSHOrder);
             EditorGUILayout.PropertyField(m_PropMaterialView);
-            // IC: controles especificos de PointLights, EnvSH e Sombras
-            if (m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.PointLights)
+            // IC: controles especificos de PointLights, EnvSH, Sombras e Radiosidade Volumetrica (SSS)
+            if (m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.PointLights ||
+                m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.EnvSH)
             {
                 EditorGUILayout.PropertyField(m_PropEnableShadows);
                 if (m_PropEnableShadows.boolValue)
                     EditorGUILayout.PropertyField(m_PropShadowBias);
+
+                EditorGUILayout.PropertyField(m_PropRadiosityBounces, new GUIContent("Radiosity Bounces (SSS)"));
+                if (m_PropRadiosityBounces.intValue > 0)
+                {
+                    EditorGUILayout.PropertyField(m_PropSubsurfaceStrength);
+                    EditorGUILayout.PropertyField(m_PropSubsurfaceThroughput);
+                    EditorGUILayout.PropertyField(m_PropSubsurfaceExtinction);
+                }
+            }
+            if (m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.PointLights)
+            {
                 EditorGUILayout.PropertyField(m_PropPointLights, true);
                 EditorGUILayout.PropertyField(m_PropAmbient);
             }
             else if (m_PropMaterialView.enumValueIndex == (int)GaussianSplatRenderer.MaterialView.EnvSH)
             {
-                EditorGUILayout.PropertyField(m_PropEnableShadows);
-                if (m_PropEnableShadows.boolValue)
-                    EditorGUILayout.PropertyField(m_PropShadowBias);
                 EditorGUILayout.PropertyField(m_PropEnvSHUsePreset, new GUIContent("Use Studio SH Preset"));
                 EditorGUILayout.PropertyField(m_PropEnvSHOrder);
                 if (m_PropEnvSHUsePreset.boolValue)
